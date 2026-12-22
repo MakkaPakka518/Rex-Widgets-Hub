@@ -973,6 +973,7 @@ checkAuth();
 </html>`;
 const loginFailCache = new Map();
 const FILE_CHUNK_SIZE = 1000000;
+const META_SCAN_BYTES = 65536;
 
 function toBytes(v) {
   if (v == null) return null;
@@ -1130,7 +1131,7 @@ export default {
       const r = await db.prepare('SELECT data FROM module_files WHERE module_id=? AND chunk_index=0').bind(id).first();
       if (!r) return null;
       const b = toBytes(r.data);
-      return b ? b.slice(0, 2048) : null;
+      return b ? b.slice(0, META_SCAN_BYTES) : null;
     }
     async function deleteModuleFile(id) {
       await db.prepare('DELETE FROM module_files WHERE module_id=?').bind(id).run();
@@ -1139,6 +1140,16 @@ export default {
     async function getCollections() {
       const res = await db.prepare('SELECT * FROM collections ORDER BY sort_order ASC, created_at ASC, rowid ASC').all();
       return (res.results || []).map(rowToCollection);
+    }
+    async function getCollectionsAndModules() {
+      const res = await db.batch([
+        db.prepare('SELECT * FROM collections ORDER BY sort_order ASC, created_at ASC, rowid ASC'),
+        db.prepare('SELECT * FROM modules ORDER BY sort_order ASC, created_at ASC, rowid ASC')
+      ]);
+      return {
+        cols: (res[0] && res[0].results || []).map(rowToCollection),
+        mods: (res[1] && res[1].results || []).map(rowToModule)
+      };
     }
     async function upsertCollection(col) {
       await db.prepare(`INSERT INTO collections
@@ -1284,7 +1295,7 @@ export default {
           const u = new URL(body.url);
           filename = u.pathname.split('/').pop() || 'import.js';
         }
-        const meta = parseMeta(filename, new Uint8Array(buf.slice(0, 2048)));
+        const meta = parseMeta(filename, new Uint8Array(buf.slice(0, META_SCAN_BYTES)));
         const exist = mods.find(m => m.source_url === body.url || (meta.id && m.widget_id === meta.id));
         const id = exist ? exist.id : genId();
         const mod = {
@@ -1325,7 +1336,8 @@ export default {
           const now = Date.now();
           const id = genId();
           const buf = new TextEncoder().encode(code);
-          const mod = { id: id, widget_id: id, filename: title.replace(/[^\w\u4e00-\u9fa5.\-]+/g, '_') + '.js', title: title, version: '', author: '', note: '', file_size: buf.byteLength, is_encrypted: false, official: body.official !== false, created_at: now, updated_at: now };
+          const meta = parseMeta(title.replace(/[^\w\u4e00-\u9fa5.\-]+/g, '_') + '.js', buf.slice(0, META_SCAN_BYTES));
+          const mod = { id: id, widget_id: meta.id || id, filename: title.replace(/[^\w\u4e00-\u9fa5.\-]+/g, '_') + '.js', title: meta.title || title, version: meta.version || '', author: meta.author || '', note: '', file_size: buf.byteLength, is_encrypted: false, official: body.official !== false, created_at: now, updated_at: now };
           await saveModuleFile(id, buf);
           await upsertModule(mod);
           const acols = await getCollections();
@@ -1341,7 +1353,7 @@ export default {
           if (!(file instanceof File) || !file.name) continue;
           const buf = await file.arrayBuffer();
           if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB): ' + file.name }, 413);
-          const meta = parseMeta(file.name, new Uint8Array(buf.slice(0, 2048)));
+          const meta = parseMeta(file.name, new Uint8Array(buf.slice(0, META_SCAN_BYTES)));
           const exist = mods.find(m => (meta.id && m.widget_id === meta.id) || m.filename === file.name);
           const base = {
             filename: file.name,
@@ -1425,7 +1437,7 @@ export default {
         if (!(file instanceof File)) return json({ error: 'No file' }, 400);
         const buf = await file.arrayBuffer();
         if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
-        const meta = parseMeta(file.name, new Uint8Array(buf.slice(0, 2048)));
+        const meta = parseMeta(file.name, new Uint8Array(buf.slice(0, META_SCAN_BYTES)));
         mod.filename = file.name;
         mod.widget_id = meta.id || mod.id;
         mod.title = meta.title || file.name.replace(/\.js$/, '');
@@ -1454,7 +1466,8 @@ export default {
         if (!remoteResp.ok) return json({ error: 'Failed to fetch: ' + remoteResp.status }, 400);
         const buf = await remoteResp.arrayBuffer();
         if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
-        const meta = parseMeta(mod.filename, new Uint8Array(buf.slice(0, 2048)));
+        const meta = parseMeta(mod.filename, new Uint8Array(buf.slice(0, META_SCAN_BYTES)));
+        mod.widget_id = meta.id || mod.id;
         mod.title = meta.title || mod.title;
         mod.version = meta.version || '';
         mod.author = meta.author || '';
@@ -1488,7 +1501,7 @@ export default {
         if (content === null) return json({ error: 'content required' }, 400);
         const bytes = new TextEncoder().encode(content);
         if (bytes.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
-        const meta = parseMeta(mod.filename, bytes.slice(0, 2048));
+        const meta = parseMeta(mod.filename, bytes.slice(0, META_SCAN_BYTES));
         mod.widget_id = meta.id || mod.id;
         mod.title = meta.title || mod.title;
         mod.version = meta.version || '';
@@ -1559,7 +1572,7 @@ export default {
         const buf = new TextEncoder().encode(f.content).buffer;
         if (buf.byteLength > 25 * 1024 * 1024) continue;
         const filename = f.filename || 'restored.js';
-        const meta = parseMeta(filename, new Uint8Array(buf.slice(0, 2048)));
+        const meta = parseMeta(filename, new Uint8Array(buf.slice(0, META_SCAN_BYTES)));
         const now = Date.now();
         const base = {
           filename,
@@ -1722,13 +1735,12 @@ export default {
     const fwdMatch = path.match(/^\/api\/collections\/([^\/]+)(?:\/(rex|fwd))?$/);
     const fwdDotMatch = path.match(/^\/api\/collections\/(.+)\.(rex|fwd)$/);
     if (fwdMatch || fwdDotMatch) {
-      const cols = await getCollections();
+      const { cols, mods: allMods } = await getCollectionsAndModules();
       const slugRaw = (fwdDotMatch ? fwdDotMatch[1] : fwdMatch[1]).replace(/\/(rex|fwd)$/, '');
       let slug = slugRaw;
       try { slug = decodeURIComponent(slugRaw); } catch (e) {}
       const col = cols.find(c => c.slug === slug);
       if (!col) return json({ error: 'Not found' }, 404);
-      const allMods = await getModules();
       const modMap = new Map(allMods.map(m => [m.id, m]));
       const widgets = [];
       const colMods = col.moduleIds || [];
@@ -1736,17 +1748,7 @@ export default {
         for (const mid of colMods) {
           const m = modMap.get(mid);
           if (!m) continue;
-          let wid = m.widget_id;
-          if ((!wid || wid === m.id) && !m.is_encrypted) {
-            try {
-              const head = await getModuleHead(mid);
-              if (head) {
-                const meta = parseMeta(m.filename, head);
-                wid = meta.id || mid;
-              }
-            } catch (e) { wid = mid; }
-          }
-          wid = wid || mid;
+          const wid = m.widget_id || m.id;
           widgets.push({
             id: wid,
             title: m.title || m.filename,
@@ -1827,18 +1829,33 @@ function parseMeta(fn, head) {
   const t = new TextDecoder().decode(head);
   const meta = {};
   const m = t.match(/\/\*[\s\S]*?WidgetMetadata\s*\{/) || t.match(/WidgetMetadata\s*=\s*\{/);
-  if (m) {
-    let depth = 1;
-    let start = m.index + m[0].length;
-    let i = start;
-    while (i < t.length && depth > 0) {
-      if (t[i] === '{') depth++;
-      else if (t[i] === '}') depth--;
-      i++;
+  if (!m) return meta;
+  let depth = 1;
+  let start = m.index + m[0].length;
+  let i = start;
+  let quote = '';
+  while (i < t.length && depth > 0) {
+    const ch = t[i];
+    if (quote) {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
     }
-    const body = t.slice(start, i - 1);
-    const pairs = body.match(/(\w+)\s*:\s*"([^"]*)"/g);
-    if (pairs) pairs.forEach(x => { const kv = x.match(/(\w+)\s*:\s*"([^"]*)"/); if (kv && !meta[kv[1]]) meta[kv[1]] = kv[2]; });
+    i++;
+  }
+  const body = t.slice(start, Math.max(start, i - 1));
+  const re = /(?:"([A-Za-z_$][\w$]*)"|'([A-Za-z_$][\w$]*)'|([A-Za-z_$][\w$]*))\s*:\s*(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)'|`((?:\\.|[^`\\])*)`)/g;
+  let kv;
+  while ((kv = re.exec(body))) {
+    const key = kv[1] || kv[2] || kv[3];
+    if (!key || meta[key]) continue;
+    const val = kv[4] !== undefined ? kv[4] : (kv[5] !== undefined ? kv[5] : kv[6]);
+    meta[key] = val.replace(/\\(['"`\\])/g, '$1');
   }
   return meta;
 }
