@@ -246,16 +246,44 @@ async function checkAuth(){
   }
 }
 
+var loginBusy=false;
 async function login(){
-  var pw = document.getElementById('pwInput').value;
-  if(!pw) return;
-  var r = await api('/api/admin/auth', {method:'POST',json:{password:pw}});
-  if(r&&r.ok){ state.isAuthed=true; state.isSub=false; showApp(); document.getElementById('pwInput').value=''; return; }
-  var r2 = await api('/api/auth/subscriber', {method:'POST',json:{password:pw}});
-  if(r2&&r2.ok){ state.isAuthed=true; state.isSub=true; state.isPub=false; state.subInfo=r2; showApp(); document.getElementById('pwInput').value=''; return; }
-  var r3 = await api('/api/auth/public', {method:'POST',json:{password:pw}});
-  if(r3&&r3.ok){ state.isAuthed=true; state.isSub=false; state.isPub=true; showApp(); document.getElementById('pwInput').value=''; return; }
-  var e=document.getElementById('loginErr'); e.style.display='block'; e.textContent='密码错误';
+  if(loginBusy) return;
+  var inp=document.getElementById('pwInput');
+  var pw=inp.value;
+  var e=document.getElementById('loginErr');
+  if(!pw){ e.style.display='block'; e.textContent='请输入密码'; return; }
+  var btn=document.querySelector('#loginGate .btn-primary');
+  loginBusy=true;
+  if(btn){ btn.disabled=true; btn.textContent='登录中…'; }
+  e.style.display='none';
+  try{
+    var res=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:pw})});
+    var data=null; try{ data=await res.json(); }catch(err){}
+    if(res.ok && data && data.ok){
+      state.isAuthed=true;
+      if(data.role==='subscriber'){
+        state.isSub=true; state.isPub=false;
+        state.subInfo={authenticated:true,quota:data.quota,used:data.used,remaining:data.remaining};
+      }else if(data.role==='public'){
+        state.isSub=false; state.isPub=true;
+      }else{
+        state.isSub=false; state.isPub=false;
+      }
+      inp.value=''; e.style.display='none'; showApp(); return;
+    }
+    if(res.status===401) e.textContent='密码错误';
+    else if(res.status===429) e.textContent=(data&&data.error)||'尝试次数过多，请稍后再试';
+    else if(res.status>=500) e.textContent='服务暂时不可用，请稍后重试';
+    else e.textContent=(data&&data.error)||'登录失败，请稍后重试';
+    e.style.display='block';
+  }catch(err){
+    e.style.display='block';
+    e.textContent='网络连接失败，请检查网络后重试';
+  }finally{
+    loginBusy=false;
+    if(btn){ btn.disabled=false; btn.textContent='登录'; }
+  }
 }
 
 async function loadAll(){
@@ -972,6 +1000,8 @@ checkAuth();
 </body>
 </html>`;
 const loginFailCache = new Map();
+const LOGIN_MAX_FAILS = 10;
+const LOGIN_WINDOW_MS = 10 * 60 * 1000;
 const FILE_CHUNK_SIZE = 1000000;
 const META_SCAN_BYTES = 65536;
 
@@ -1201,30 +1231,67 @@ export default {
       return await getSubscriberById(c[1]);
     }
 
-    async function loginLocked(ip) {
+    function loginFailState(ip) {
+      const now = Date.now();
       const e = loginFailCache.get(ip);
-      return !!(e && e.count >= 5 && e.expire > Date.now());
+      if (!e || e.expire <= now) {
+        if (e) loginFailCache.delete(ip);
+        return { locked: false, retryAfter: 0 };
+      }
+      return { locked: e.count >= LOGIN_MAX_FAILS, retryAfter: Math.max(1, Math.ceil((e.expire - now) / 1000)) };
     }
-    async function addLoginFail(ip) {
-      const e = loginFailCache.get(ip) || { count: 0, expire: 0 };
+    function tooManyResponse(retryAfter) {
+      return json({ error: '尝试次数过多，请稍后再试', retryAfter }, 429, { 'Retry-After': String(retryAfter) });
+    }
+    function addLoginFail(ip) {
+      const now = Date.now();
+      let e = loginFailCache.get(ip);
+      if (!e || e.expire <= now) e = { count: 0, expire: now + LOGIN_WINDOW_MS };
       e.count += 1;
-      e.expire = Date.now() + 600000;
+      e.expire = now + LOGIN_WINDOW_MS;
       loginFailCache.set(ip, e);
+      if (loginFailCache.size > 2000) {
+        for (const [k, v] of loginFailCache) if (v.expire <= now) loginFailCache.delete(k);
+      }
+      if (e.count >= LOGIN_MAX_FAILS) return tooManyResponse(Math.ceil((e.expire - now) / 1000));
+      return json({ error: '密码错误' }, 401);
     }
-    async function clearLoginFails(ip) { loginFailCache.delete(ip); }
+    function clearLoginFails(ip) { loginFailCache.delete(ip); }
+
+    if (path === '/api/auth/login') {
+      if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
+      const state = loginFailState(clientIp);
+      if (state.locked) return tooManyResponse(state.retryAfter);
+      const body = await request.json().catch(() => ({}));
+      const password = typeof body.password === 'string' ? body.password : '';
+      if (!password) return json({ error: '请输入密码' }, 400);
+      const hash = await sha256(password);
+      if (ADMIN_HASH && safeEqual(hash, ADMIN_HASH)) {
+        clearLoginFails(clientIp);
+        return json({ ok: true, role: 'admin' }, 200, { 'Set-Cookie': 'fwh_admin=' + hash + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
+      }
+      const sub = await getSubscriberByPassword(password);
+      if (sub) {
+        clearLoginFails(clientIp);
+        return json({ ok: true, role: 'subscriber', quota: sub.quota, used: sub.used, remaining: Math.max(0, (sub.quota || 0) - (sub.used || 0)) }, 200, { 'Set-Cookie': 'fwh_sub=' + sub.id + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
+      }
+      if (PUBLIC_HASH && safeEqual(hash, PUBLIC_HASH)) {
+        clearLoginFails(clientIp);
+        return json({ ok: true, role: 'public' }, 200, { 'Set-Cookie': 'fwh_pub=' + hash + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
+      }
+      return addLoginFail(clientIp);
+    }
 
     if (path === '/api/admin/auth') {
       if (method === 'GET') return json({ enabled: !!ADMIN_HASH, authenticated: verifyAuth(request) });
       if (method === 'POST') {
         if (!ADMIN_HASH) return json({ error: 'server not configured' }, 503);
-        if (await loginLocked(clientIp)) return json({ error: 'too many attempts, try again later' }, 429);
+        const state = loginFailState(clientIp);
+        if (state.locked) return tooManyResponse(state.retryAfter);
         const { password } = await request.json().catch(() => ({}));
         const hash = password ? await sha256(password) : '';
-        if (!hash || !safeEqual(hash, ADMIN_HASH)) {
-          await addLoginFail(clientIp);
-          return json({ error: 'wrong password' }, 401);
-        }
-        await clearLoginFails(clientIp);
+        if (!hash || !safeEqual(hash, ADMIN_HASH)) return addLoginFail(clientIp);
+        clearLoginFails(clientIp);
         return json({ ok: true }, 200, { 'Set-Cookie': 'fwh_admin=' + hash + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
       }
     }
@@ -1236,11 +1303,12 @@ export default {
         return json({ authenticated: true, quota: sub.quota, used: sub.used, remaining: Math.max(0, (sub.quota || 0) - (sub.used || 0)) });
       }
       if (method === 'POST') {
-        if (await loginLocked(clientIp)) return json({ error: 'too many attempts, try again later' }, 429);
+        const state = loginFailState(clientIp);
+        if (state.locked) return tooManyResponse(state.retryAfter);
         const { password } = await request.json().catch(() => ({}));
         const sub = password ? await getSubscriberByPassword(password) : null;
-        if (!sub) { await addLoginFail(clientIp); return json({ error: 'wrong password' }, 401); }
-        await clearLoginFails(clientIp);
+        if (!sub) return addLoginFail(clientIp);
+        clearLoginFails(clientIp);
         return json({ ok: true, quota: sub.quota, used: sub.used, remaining: Math.max(0, (sub.quota || 0) - (sub.used || 0)) }, 200, { 'Set-Cookie': 'fwh_sub=' + sub.id + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
       }
     }
@@ -1249,14 +1317,12 @@ export default {
       if (method === 'GET') return json({ enabled: !!PUBLIC_HASH, authenticated: verifyPublicAuth(request) });
       if (method === 'POST') {
         if (!PUBLIC_HASH) return json({ error: 'server not configured' }, 503);
-        if (await loginLocked(clientIp)) return json({ error: 'too many attempts, try again later' }, 429);
+        const state = loginFailState(clientIp);
+        if (state.locked) return tooManyResponse(state.retryAfter);
         const { password } = await request.json().catch(() => ({}));
         const hash = password ? await sha256(password) : '';
-        if (!hash || !safeEqual(hash, PUBLIC_HASH)) {
-          await addLoginFail(clientIp);
-          return json({ error: 'wrong password' }, 401);
-        }
-        await clearLoginFails(clientIp);
+        if (!hash || !safeEqual(hash, PUBLIC_HASH)) return addLoginFail(clientIp);
+        clearLoginFails(clientIp);
         return json({ ok: true }, 200, { 'Set-Cookie': 'fwh_pub=' + hash + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
       }
     }
