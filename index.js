@@ -972,19 +972,79 @@ checkAuth();
 </body>
 </html>`;
 const loginFailCache = new Map();
+const FILE_CHUNK_SIZE = 1000000;
+
+function toBytes(v) {
+  if (v == null) return null;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (Array.isArray(v)) return Uint8Array.from(v);
+  if (typeof v === 'object' && Array.isArray(v.data)) return Uint8Array.from(v.data);
+  return null;
+}
+
+function rowToModule(r) {
+  const m = {
+    id: r.id,
+    note: r.note || '',
+    created_at: r.created_at,
+    filename: r.filename || '',
+    widget_id: r.widget_id || r.id,
+    title: r.title || '',
+    version: r.version || '',
+    author: r.author || '',
+    file_size: r.file_size || 0,
+    is_encrypted: r.is_encrypted ? 1 : 0,
+    updated_at: r.updated_at
+  };
+  if (r.source_url !== null && r.source_url !== undefined) m.source_url = r.source_url;
+  if (r.official !== null && r.official !== undefined) m.official = !!r.official;
+  return m;
+}
+
+function rowToCollection(r) {
+  let ids = [];
+  try { ids = JSON.parse(r.module_ids || '[]'); } catch (e) { ids = []; }
+  if (!Array.isArray(ids)) ids = [];
+  return {
+    id: r.id,
+    slug: r.slug,
+    title: r.title,
+    description: r.description || '',
+    icon_url: r.icon_url || '',
+    moduleIds: ids,
+    autoAll: !!r.auto_all,
+    owner: r.owner || 'admin',
+    created_at: r.created_at,
+    updated_at: r.updated_at,
+    official: !!r.official
+  };
+}
+
+function rowToSubscriber(r) {
+  return {
+    id: r.id,
+    label: r.label || '',
+    password: r.password || '',
+    quota: r.quota || 0,
+    used: r.used || 0,
+    created_at: r.created_at
+  };
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
 
-    
+    if (!env.REX_DB) return json({ error: 'D1 binding REX_DB is missing' }, 500);
+
     if (url.protocol === 'http:' && url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') {
       url.protocol = 'https:';
       return Response.redirect(url.toString(), 308);
     }
 
-    
     if (method === 'OPTIONS') {
       return new Response(null, {
         headers: {
@@ -996,25 +1056,140 @@ export default {
       });
     }
 
-    
-    const ADMIN_HASH = (await env.REX_KV.get('admin_password')) || (env.ADMIN_SECRET ? await sha256(env.ADMIN_SECRET) : '');
+    const db = env.REX_DB;
+
+    async function getSetting(key) {
+      const r = await db.prepare('SELECT value FROM settings WHERE key=?').bind(key).first();
+      return r ? r.value : null;
+    }
+    async function setSetting(key, value) {
+      await db.prepare('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value')
+        .bind(key, String(value)).run();
+    }
+
+    const ADMIN_HASH = (await getSetting('admin_password')) || (env.ADMIN_SECRET ? await sha256(env.ADMIN_SECRET) : '');
     const PUBLIC_HASH = env.PUBLIC_SECRET ? await sha256(env.PUBLIC_SECRET) : '';
     const clientIp = request.headers.get('CF-Connecting-IP') || 'unknown';
     function verifyAuth(r) {
-      const c = (r.headers.get('Cookie')||'').match(/fwh_admin=([^;]+)/);
+      const c = (r.headers.get('Cookie') || '').match(/fwh_admin=([^;]+)/);
       return !!ADMIN_HASH && !!c && safeEqual(c[1], ADMIN_HASH);
     }
     function verifyPublicAuth(r) {
-      const c = (r.headers.get('Cookie')||'').match(/fwh_pub=([^;]+)/);
+      const c = (r.headers.get('Cookie') || '').match(/fwh_pub=([^;]+)/);
       return !!PUBLIC_HASH && !!c && safeEqual(c[1], PUBLIC_HASH);
     }
-    async function findSubscriber(req) {
-      const c = (req.headers.get('Cookie')||'').match(/fwh_sub=([^;]+)/);
-      if (!c) return null;
-      const subs = await getSubscribers();
-      return subs.find(x => x.id === c[1]) || null;
+
+    async function getModules() {
+      const res = await db.prepare('SELECT * FROM modules ORDER BY sort_order ASC, created_at ASC, rowid ASC').all();
+      return (res.results || []).map(rowToModule);
     }
-    
+    async function upsertModule(mod) {
+      const sourceUrl = mod.source_url !== undefined && mod.source_url !== null ? mod.source_url : null;
+      const official = Object.prototype.hasOwnProperty.call(mod, 'official') && mod.official !== undefined ? (mod.official ? 1 : 0) : null;
+      await db.prepare(`INSERT INTO modules
+        (id,sort_order,filename,widget_id,title,version,author,note,file_size,is_encrypted,source_url,official,created_at,updated_at)
+        VALUES (?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM modules), ?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          filename=excluded.filename, widget_id=excluded.widget_id, title=excluded.title, version=excluded.version,
+          author=excluded.author, note=excluded.note, file_size=excluded.file_size, is_encrypted=excluded.is_encrypted,
+          source_url=excluded.source_url, official=excluded.official,
+          created_at=COALESCE(modules.created_at, excluded.created_at), updated_at=excluded.updated_at`)
+        .bind(mod.id, mod.filename || '', mod.widget_id || mod.id, mod.title || '', mod.version || '', mod.author || '',
+          mod.note || '', mod.file_size || 0, mod.is_encrypted ? 1 : 0, sourceUrl, official,
+          mod.created_at || Date.now(), mod.updated_at || Date.now()).run();
+    }
+    async function deleteModuleRow(id) {
+      await db.prepare('DELETE FROM modules WHERE id=?').bind(id).run();
+    }
+    async function saveModuleFile(id, buf) {
+      const bytes = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+      const stmts = [db.prepare('DELETE FROM module_files WHERE module_id=?').bind(id)];
+      if (bytes.length === 0) {
+        stmts.push(db.prepare('INSERT INTO module_files (module_id,chunk_index,data) VALUES (?,0,?)').bind(id, new Uint8Array(0)));
+      } else {
+        let ci = 0;
+        for (let i = 0; i < bytes.length; i += FILE_CHUNK_SIZE) {
+          const chunk = bytes.slice(i, Math.min(i + FILE_CHUNK_SIZE, bytes.length));
+          stmts.push(db.prepare('INSERT INTO module_files (module_id,chunk_index,data) VALUES (?,?,?)').bind(id, ci++, chunk));
+        }
+      }
+      await db.batch(stmts);
+    }
+    async function getModuleFile(id) {
+      const res = await db.prepare('SELECT chunk_index, data FROM module_files WHERE module_id=? ORDER BY chunk_index ASC').bind(id).all();
+      if (!res.results || !res.results.length) return null;
+      const parts = res.results.map(r => toBytes(r.data) || new Uint8Array(0));
+      let total = 0;
+      for (const p of parts) total += p.length;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) { out.set(p, off); off += p.length; }
+      return out.buffer;
+    }
+    async function getModuleHead(id) {
+      const r = await db.prepare('SELECT data FROM module_files WHERE module_id=? AND chunk_index=0').bind(id).first();
+      if (!r) return null;
+      const b = toBytes(r.data);
+      return b ? b.slice(0, 2048) : null;
+    }
+    async function deleteModuleFile(id) {
+      await db.prepare('DELETE FROM module_files WHERE module_id=?').bind(id).run();
+    }
+
+    async function getCollections() {
+      const res = await db.prepare('SELECT * FROM collections ORDER BY sort_order ASC, created_at ASC, rowid ASC').all();
+      return (res.results || []).map(rowToCollection);
+    }
+    async function upsertCollection(col) {
+      await db.prepare(`INSERT INTO collections
+        (id,sort_order,slug,title,description,icon_url,module_ids,auto_all,official,owner,created_at,updated_at)
+        VALUES (?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM collections), ?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET
+          slug=excluded.slug, title=excluded.title, description=excluded.description, icon_url=excluded.icon_url,
+          module_ids=excluded.module_ids, auto_all=excluded.auto_all, official=excluded.official,
+          owner=excluded.owner, created_at=COALESCE(collections.created_at, excluded.created_at), updated_at=excluded.updated_at`)
+        .bind(col.id, col.slug || '', col.title || '', col.description || '', col.icon_url || '',
+          JSON.stringify(Array.isArray(col.moduleIds) ? col.moduleIds : []),
+          col.autoAll ? 1 : 0, col.official ? 1 : 0, col.owner || 'admin',
+          col.created_at || Date.now(), col.updated_at || Date.now()).run();
+    }
+    async function deleteCollectionRow(id) {
+      await db.prepare('DELETE FROM collections WHERE id=?').bind(id).run();
+    }
+
+    async function getSubscribers() {
+      const res = await db.prepare('SELECT * FROM subscribers ORDER BY sort_order ASC, created_at ASC, rowid ASC').all();
+      return (res.results || []).map(rowToSubscriber);
+    }
+    async function getSubscriberById(id) {
+      const r = await db.prepare('SELECT * FROM subscribers WHERE id=?').bind(id).first();
+      return r ? rowToSubscriber(r) : null;
+    }
+    async function getSubscriberByPassword(password) {
+      const r = await db.prepare('SELECT * FROM subscribers WHERE password=?').bind(password).first();
+      return r ? rowToSubscriber(r) : null;
+    }
+    async function upsertSubscriber(sub) {
+      await db.prepare(`INSERT INTO subscribers (id,sort_order,label,password,quota,used,created_at)
+        VALUES (?, (SELECT COALESCE(MAX(sort_order), -1) + 1 FROM subscribers), ?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET label=excluded.label, password=excluded.password,
+          quota=excluded.quota, used=excluded.used, created_at=COALESCE(subscribers.created_at, excluded.created_at)`)
+        .bind(sub.id, sub.label || '', sub.password || '', sub.quota || 0, sub.used || 0, sub.created_at || Date.now()).run();
+    }
+    async function deleteSubscriberRow(id) {
+      await db.prepare('DELETE FROM subscribers WHERE id=?').bind(id).run();
+    }
+    async function incrementSubscriberUsed(id) {
+      const r = await db.prepare('UPDATE subscribers SET used = COALESCE(used,0) + 1 WHERE id=? AND COALESCE(used,0) < COALESCE(quota,0)').bind(id).run();
+      return !!(r.meta && r.meta.changes);
+    }
+
+    async function findSubscriber(req) {
+      const c = (req.headers.get('Cookie') || '').match(/fwh_sub=([^;]+)/);
+      if (!c) return null;
+      return await getSubscriberById(c[1]);
+    }
+
     async function loginLocked(ip) {
       const e = loginFailCache.get(ip);
       return !!(e && e.count >= 5 && e.expire > Date.now());
@@ -1027,84 +1202,71 @@ export default {
     }
     async function clearLoginFails(ip) { loginFailCache.delete(ip); }
 
-    async function getModules() { const d = await env.REX_KV.get('modules','json'); return d||[]; }
-    async function saveModules(m) { await env.REX_KV.put('modules',JSON.stringify(m)); }
-    async function getCollections() { const d = await env.REX_KV.get('collections','json'); return d||[]; }
-    async function saveCollections(c) { await env.REX_KV.put('collections',JSON.stringify(c)); }
-    async function getSubscribers() { const d = await env.REX_KV.get('subscribers','json'); return d||[]; }
-    async function saveSubscribers(s) { await env.REX_KV.put('subscribers',JSON.stringify(s)); }
-
-    
     if (path === '/api/admin/auth') {
       if (method === 'GET') return json({ enabled: !!ADMIN_HASH, authenticated: verifyAuth(request) });
       if (method === 'POST') {
         if (!ADMIN_HASH) return json({ error: 'server not configured' }, 503);
         if (await loginLocked(clientIp)) return json({ error: 'too many attempts, try again later' }, 429);
-        const { password } = await request.json().catch(()=>({}));
+        const { password } = await request.json().catch(() => ({}));
         const hash = password ? await sha256(password) : '';
         if (!hash || !safeEqual(hash, ADMIN_HASH)) {
           await addLoginFail(clientIp);
           return json({ error: 'wrong password' }, 401);
         }
         await clearLoginFails(clientIp);
-        return json({ ok: true }, 200, { 'Set-Cookie': 'fwh_admin='+hash+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
+        return json({ ok: true }, 200, { 'Set-Cookie': 'fwh_admin=' + hash + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
       }
     }
 
-    
     if (path === '/api/auth/subscriber') {
       if (method === 'GET') {
         const sub = await findSubscriber(request);
         if (!sub) return json({ authenticated: false });
-        return json({ authenticated: true, quota: sub.quota, used: sub.used, remaining: Math.max(0,(sub.quota||0)-(sub.used||0)) });
+        return json({ authenticated: true, quota: sub.quota, used: sub.used, remaining: Math.max(0, (sub.quota || 0) - (sub.used || 0)) });
       }
       if (method === 'POST') {
         if (await loginLocked(clientIp)) return json({ error: 'too many attempts, try again later' }, 429);
-        const { password } = await request.json().catch(()=>({}));
-        const subs = await getSubscribers();
-        const sub = subs.find(x => x.password && safeEqual(x.password, password));
+        const { password } = await request.json().catch(() => ({}));
+        const sub = password ? await getSubscriberByPassword(password) : null;
         if (!sub) { await addLoginFail(clientIp); return json({ error: 'wrong password' }, 401); }
         await clearLoginFails(clientIp);
-        return json({ ok: true, quota: sub.quota, used: sub.used, remaining: Math.max(0,(sub.quota||0)-(sub.used||0)) }, 200, { 'Set-Cookie': 'fwh_sub='+sub.id+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
+        return json({ ok: true, quota: sub.quota, used: sub.used, remaining: Math.max(0, (sub.quota || 0) - (sub.used || 0)) }, 200, { 'Set-Cookie': 'fwh_sub=' + sub.id + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
       }
     }
 
-    
     if (path === '/api/auth/public') {
       if (method === 'GET') return json({ enabled: !!PUBLIC_HASH, authenticated: verifyPublicAuth(request) });
       if (method === 'POST') {
         if (!PUBLIC_HASH) return json({ error: 'server not configured' }, 503);
         if (await loginLocked(clientIp)) return json({ error: 'too many attempts, try again later' }, 429);
-        const { password } = await request.json().catch(()=>({}));
+        const { password } = await request.json().catch(() => ({}));
         const hash = password ? await sha256(password) : '';
         if (!hash || !safeEqual(hash, PUBLIC_HASH)) {
           await addLoginFail(clientIp);
           return json({ error: 'wrong password' }, 401);
         }
         await clearLoginFails(clientIp);
-        return json({ ok: true }, 200, { 'Set-Cookie': 'fwh_pub='+hash+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
+        return json({ ok: true }, 200, { 'Set-Cookie': 'fwh_pub=' + hash + '; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=86400' });
       }
     }
 
-    
     if (path === '/api/settings') {
-      const getSt = async () => { try { const raw = await env.REX_KV.get('settings'); return raw ? JSON.parse(raw) : {}; } catch(e){ return {}; } };
+      const getSt = async () => { try { const raw = await getSetting('settings'); return raw ? JSON.parse(raw) : {}; } catch (e) { return {}; } };
       if (method === 'GET') {
         const st = await getSt();
         return json({ defaultTheme: st.defaultTheme || 'auto' });
       }
       if (method === 'PUT') {
         if (!verifyAuth(request)) return json({ error: 'Unauthorized' }, 401);
-        const body = await request.json().catch(()=>({}));
-        const t = ['auto','light','dark','poster'].indexOf(body.defaultTheme) >= 0 ? body.defaultTheme : 'auto';
+        const body = await request.json().catch(() => ({}));
+        const t = ['auto', 'light', 'dark', 'poster'].indexOf(body.defaultTheme) >= 0 ? body.defaultTheme : 'auto';
         const st = await getSt();
         st.defaultTheme = t;
-        await env.REX_KV.put('settings', JSON.stringify(st));
+        await setSetting('settings', JSON.stringify(st));
         return json({ ok: true, defaultTheme: t });
       }
     }
 
-    
     if (path === '/api/admin/modules/import') {
       if (!verifyAuth(request)) return json({ error: 'Unauthorized' }, 401);
       if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
@@ -1115,9 +1277,9 @@ export default {
       let filename = body.filename || '';
       try {
         const remoteResp = await fetch(body.url);
-        if (!remoteResp.ok) return json({ error: 'Failed to fetch URL: '+remoteResp.status }, 400);
+        if (!remoteResp.ok) return json({ error: 'Failed to fetch URL: ' + remoteResp.status }, 400);
         const buf = await remoteResp.arrayBuffer();
-        if (buf.byteLength > 25*1024*1024) return json({ error: 'File too large (KV limit 25MB)' }, 413);
+        if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
         if (!filename) {
           const u = new URL(body.url);
           filename = u.pathname.split('/').pop() || 'import.js';
@@ -1136,16 +1298,15 @@ export default {
           note: exist ? (exist.note || '') : '',
           created_at: exist ? exist.created_at : now, updated_at: now
         };
-        if (exist) mods[mods.indexOf(exist)] = mod; else mods.push(mod);
-        await env.REX_KV.put('file:' + id, buf);
-        await saveModules(mods);
+        if (exist && exist.official !== undefined) mod.official = exist.official;
+        await saveModuleFile(id, buf);
+        await upsertModule(mod);
         return json({ ok: true, added: exist ? [] : [mod], updated: exist ? [mod] : [] }, 201);
       } catch (e) {
         return json({ error: 'Failed to fetch: ' + e.message }, 400);
       }
     }
 
-    
     if (path === '/api/admin/modules') {
       const mods = await getModules();
       if (method === 'GET') {
@@ -1156,7 +1317,7 @@ export default {
       if (method === 'POST') {
         const ct = request.headers.get('content-type') || '';
         if (ct.includes('application/json')) {
-          const body = await request.json().catch(()=>({}));
+          const body = await request.json().catch(() => ({}));
           const title = String(body.title || '').trim();
           const code = String(body.code || '');
           if (!title) return json({ error: '请输入模块名称' }, 400);
@@ -1165,13 +1326,12 @@ export default {
           const id = genId();
           const buf = new TextEncoder().encode(code);
           const mod = { id: id, widget_id: id, filename: title.replace(/[^\w\u4e00-\u9fa5.\-]+/g, '_') + '.js', title: title, version: '', author: '', note: '', file_size: buf.byteLength, is_encrypted: false, official: body.official !== false, created_at: now, updated_at: now };
-          mods.push(mod);
-          await env.REX_KV.put('file:' + id, buf);
-          await saveModules(mods);
+          await saveModuleFile(id, buf);
+          await upsertModule(mod);
           const acols = await getCollections();
-          let achanged = false;
-          acols.forEach(c => { if (c.autoAll && Array.isArray(c.moduleIds) && c.moduleIds.indexOf(id) < 0) { c.moduleIds.push(id); c.updated_at = now; achanged = true; } });
-          if (achanged) await saveCollections(acols);
+          const achanged = [];
+          acols.forEach(c => { if (c.autoAll && Array.isArray(c.moduleIds) && c.moduleIds.indexOf(id) < 0) { c.moduleIds.push(id); c.updated_at = now; achanged.push(c); } });
+          for (const c of achanged) await upsertCollection(c);
           return json({ ok: true, id: id }, 201);
         }
         const fd = await request.formData();
@@ -1180,14 +1340,13 @@ export default {
         for (const file of files) {
           if (!(file instanceof File) || !file.name) continue;
           const buf = await file.arrayBuffer();
-          if (buf.byteLength > 25*1024*1024) return json({ error: 'File too large (KV limit 25MB): ' + file.name }, 413);
-          const meta = parseMeta(file.name, new Uint8Array(buf.slice(0,2048)));
-          
+          if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB): ' + file.name }, 413);
+          const meta = parseMeta(file.name, new Uint8Array(buf.slice(0, 2048)));
           const exist = mods.find(m => (meta.id && m.widget_id === meta.id) || m.filename === file.name);
           const base = {
             filename: file.name,
             widget_id: meta.id || (exist ? exist.id : ''),
-            title: meta.title || file.name.replace(/\.js$/,''),
+            title: meta.title || file.name.replace(/\.js$/, ''),
             version: meta.version || '', author: meta.author || '',
             file_size: buf.byteLength,
             is_encrypted: isEncrypted(new Uint8Array(buf)),
@@ -1196,31 +1355,31 @@ export default {
           if (exist) {
             Object.assign(exist, base);
             if (!meta.id) exist.widget_id = exist.id;
-            await env.REX_KV.put('file:'+exist.id, buf);
+            await saveModuleFile(exist.id, buf);
+            await upsertModule(exist);
             updated.push(exist);
           } else {
             const id = genId();
             const mod = Object.assign({ id, note: '', created_at: now }, base, { widget_id: meta.id || id });
             mods.push(mod);
             added.push(mod);
-            await env.REX_KV.put('file:'+id, buf);
+            await saveModuleFile(id, buf);
+            await upsertModule(mod);
           }
         }
         if (added.length || updated.length) {
-          await saveModules(mods);
-          // 自动加入开启了「选择全部模块」的合集
           const acols = await getCollections();
-          let achanged = false;
+          const achanged = [];
           for (const m of added) {
             acols.forEach(c => {
               if (c.autoAll && Array.isArray(c.moduleIds) && c.moduleIds.indexOf(m.id) < 0) {
                 c.moduleIds.push(m.id);
                 c.updated_at = Date.now();
-                achanged = true;
+                achanged.push(c);
               }
             });
           }
-          if (achanged) await saveCollections(acols);
+          for (const c of achanged) await upsertCollection(c);
           return json({ ok: true, added, updated }, 201);
         }
         return json({ error: 'no valid files' }, 400);
@@ -1229,13 +1388,18 @@ export default {
         const id = url.searchParams.get('id');
         const idx = mods.findIndex(m => m.id === id);
         if (idx === -1) return json({ error: 'Not found' }, 404);
-        await env.REX_KV.delete('file:'+id);
+        await deleteModuleFile(id);
+        await deleteModuleRow(id);
         mods.splice(idx, 1);
-        await saveModules(mods);
         const cols = await getCollections();
-        let changed = false;
-        cols.forEach(c => { if (c.moduleIds) { const before = c.moduleIds.length; c.moduleIds = c.moduleIds.filter(mid => mid !== id); if (before !== c.moduleIds.length) changed = true; } });
-        if (changed) await saveCollections(cols);
+        const changed = [];
+        cols.forEach(c => {
+          if (Array.isArray(c.moduleIds) && c.moduleIds.includes(id)) {
+            c.moduleIds = c.moduleIds.filter(mid => mid !== id);
+            changed.push(c);
+          }
+        });
+        for (const c of changed) await upsertCollection(c);
         return json({ ok: true });
       }
       if (method === 'PATCH') {
@@ -1249,7 +1413,7 @@ export default {
         if (body.note !== undefined) mod.note = body.note;
         if (body.official !== undefined) mod.official = !!body.official;
         mod.updated_at = Date.now();
-        await saveModules(mods);
+        await upsertModule(mod);
         return json({ ok: true });
       }
       if (method === 'PUT') {
@@ -1260,23 +1424,22 @@ export default {
         const file = fd.get('file');
         if (!(file instanceof File)) return json({ error: 'No file' }, 400);
         const buf = await file.arrayBuffer();
-        if (buf.byteLength > 25*1024*1024) return json({ error: 'File too large (KV limit 25MB)' }, 413);
-        const meta = parseMeta(file.name, new Uint8Array(buf.slice(0,2048)));
+        if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
+        const meta = parseMeta(file.name, new Uint8Array(buf.slice(0, 2048)));
         mod.filename = file.name;
         mod.widget_id = meta.id || mod.id;
-        mod.title = meta.title || file.name.replace(/\.js$/,'');
+        mod.title = meta.title || file.name.replace(/\.js$/, '');
         mod.version = meta.version || '';
         mod.author = meta.author || '';
         mod.file_size = buf.byteLength;
         mod.is_encrypted = isEncrypted(new Uint8Array(buf));
         mod.updated_at = Date.now();
-        await env.REX_KV.put('file:'+id, buf);
-        await saveModules(mods);
+        await saveModuleFile(id, buf);
+        await upsertModule(mod);
         return json({ ok: true });
       }
     }
 
-    
     const refreshMatch = path.match(/^\/api\/admin\/modules\/([^\/]+)\/refresh$/);
     if (refreshMatch) {
       if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
@@ -1288,9 +1451,9 @@ export default {
       if (!mod.source_url) return json({ error: 'No source URL' }, 400);
       try {
         const remoteResp = await fetch(mod.source_url);
-        if (!remoteResp.ok) return json({ error: 'Failed to fetch: '+remoteResp.status }, 400);
+        if (!remoteResp.ok) return json({ error: 'Failed to fetch: ' + remoteResp.status }, 400);
         const buf = await remoteResp.arrayBuffer();
-        if (buf.byteLength > 25*1024*1024) return json({ error: 'File too large (KV limit 25MB)' }, 413);
+        if (buf.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
         const meta = parseMeta(mod.filename, new Uint8Array(buf.slice(0, 2048)));
         mod.title = meta.title || mod.title;
         mod.version = meta.version || '';
@@ -1298,15 +1461,14 @@ export default {
         mod.file_size = buf.byteLength;
         mod.is_encrypted = isEncrypted(new Uint8Array(buf));
         mod.updated_at = Date.now();
-        await env.REX_KV.put('file:'+modId, buf);
-        await saveModules(mods);
+        await saveModuleFile(modId, buf);
+        await upsertModule(mod);
         return json({ ok: true });
       } catch (e) {
-        return json({ error: 'Refresh failed: '+e.message }, 400);
+        return json({ error: 'Refresh failed: ' + e.message }, 400);
       }
     }
 
-    
     const sourceMatch = path.match(/^\/api\/admin\/modules\/([^\/]+)\/source$/);
     if (sourceMatch) {
       if (!verifyAuth(request)) return json({ error: 'Unauthorized' }, 401);
@@ -1315,7 +1477,7 @@ export default {
       const mod = mods.find(m => m.id === modId);
       if (!mod) return json({ error: 'Not found' }, 404);
       if (method === 'GET') {
-        const buf = await env.REX_KV.get('file:'+modId, 'arrayBuffer');
+        const buf = await getModuleFile(modId);
         if (!buf) return json({ error: 'File not found' }, 404);
         const content = new TextDecoder().decode(buf);
         return json({ id: mod.id, filename: mod.filename, content, updated_at: mod.updated_at, is_encrypted: mod.is_encrypted });
@@ -1325,7 +1487,7 @@ export default {
         const content = typeof body.content === 'string' ? body.content : null;
         if (content === null) return json({ error: 'content required' }, 400);
         const bytes = new TextEncoder().encode(content);
-        if (bytes.byteLength > 25*1024*1024) return json({ error: 'File too large (KV limit 25MB)' }, 413);
+        if (bytes.byteLength > 25 * 1024 * 1024) return json({ error: 'File too large (max 25MB)' }, 413);
         const meta = parseMeta(mod.filename, bytes.slice(0, 2048));
         mod.widget_id = meta.id || mod.id;
         mod.title = meta.title || mod.title;
@@ -1334,62 +1496,57 @@ export default {
         mod.file_size = bytes.byteLength;
         mod.is_encrypted = isEncrypted(bytes);
         mod.updated_at = Date.now();
-        await env.REX_KV.put('file:'+modId, bytes);
-        await saveModules(mods);
+        await saveModuleFile(modId, bytes);
+        await upsertModule(mod);
         return json({ ok: true, file_size: bytes.byteLength, version: mod.version, title: mod.title });
       }
       return json({ error: 'Method not allowed' }, 405);
     }
 
-    
     if (path === '/api/admin/change-password') {
       if (method !== 'POST') return json({ error: 'Method not allowed' }, 405);
       if (!verifyAuth(request)) return json({ error: 'Unauthorized' }, 401);
       const body = await request.json().catch(() => ({}));
       if (!body.password || body.password.length < 4) return json({ error: 'Password too short' }, 400);
-      await env.REX_KV.put('admin_password', await sha256(body.password));
+      await setSetting('admin_password', await sha256(body.password));
       return json({ ok: true });
     }
 
-    
     if (path === '/api/admin/subscribers') {
       if (!verifyAuth(request)) return json({ error: 'Unauthorized' }, 401);
       const subs = await getSubscribers();
       if (method === 'GET') {
-        return json(subs.map(s => ({ id: s.id, label: s.label || '', password: s.password || '', quota: s.quota, used: s.used||0, remaining: Math.max(0,(s.quota||0)-(s.used||0)), created_at: s.created_at })));
+        return json(subs.map(s => ({ id: s.id, label: s.label || '', password: s.password || '', quota: s.quota, used: s.used || 0, remaining: Math.max(0, (s.quota || 0) - (s.used || 0)), created_at: s.created_at })));
       }
       if (method === 'POST') {
-        const body = await request.json().catch(()=>({}));
-        const password = (body.password||'').trim();
+        const body = await request.json().catch(() => ({}));
+        const password = (body.password || '').trim();
         if (!password || password.length < 4) return json({ error: '密码至少 4 位' }, 400);
         if (subs.some(s => s.password === password)) return json({ error: '该订阅者密码已存在' }, 400);
         const quota = (typeof body.quota === 'number' && body.quota >= 0) ? Math.floor(body.quota) : 2;
-        const sub = { id: genId(), label: (body.label||'').trim(), password: password, quota: quota, used: 0, created_at: Date.now() };
-        subs.push(sub);
-        await saveSubscribers(subs);
+        const sub = { id: genId(), label: (body.label || '').trim(), password: password, quota: quota, used: 0, created_at: Date.now() };
+        await upsertSubscriber(sub);
         return json({ ok: true, id: sub.id }, 201);
       }
       if (method === 'PATCH') {
-        const body = await request.json().catch(()=>({}));
+        const body = await request.json().catch(() => ({}));
         const sub = subs.find(x => x.id === body.id);
         if (!sub) return json({ error: 'Not found' }, 404);
         if (typeof body.quota === 'number' && body.quota >= 0) sub.quota = Math.floor(body.quota);
         if (body.label !== undefined) sub.label = String(body.label).trim();
-        await saveSubscribers(subs);
+        await upsertSubscriber(sub);
         return json({ ok: true });
       }
       if (method === 'DELETE') {
         const id = url.searchParams.get('id');
         const idx = subs.findIndex(x => x.id === id);
         if (idx === -1) return json({ error: 'Not found' }, 404);
-        subs.splice(idx, 1);
-        await saveSubscribers(subs);
+        await deleteSubscriberRow(id);
         return json({ ok: true });
       }
       return json({ error: 'Method not allowed' }, 405);
     }
 
-    
     if (path === '/api/admin/backup/restore' && method === 'POST') {
       if (!verifyAuth(request)) return json({ error: 'Unauthorized' }, 401);
       const body = await request.json().catch(() => ({}));
@@ -1400,9 +1557,9 @@ export default {
         const f = files[fid];
         if (!f || typeof f.content !== 'string') continue;
         const buf = new TextEncoder().encode(f.content).buffer;
-        if (buf.byteLength > 25*1024*1024) continue;
+        if (buf.byteLength > 25 * 1024 * 1024) continue;
         const filename = f.filename || 'restored.js';
-        const meta = parseMeta(filename, new Uint8Array(buf.slice(0,2048)));
+        const meta = parseMeta(filename, new Uint8Array(buf.slice(0, 2048)));
         const now = Date.now();
         const base = {
           filename,
@@ -1414,18 +1571,20 @@ export default {
           updated_at: now
         };
         const exist = mods.find(m => m.id === fid);
-        if (exist) Object.assign(exist, base);
-        else mods.push(Object.assign({ id: fid, note: '', created_at: now, source_url: f.source_url || '' }, base));
-        await env.REX_KV.put('file:'+fid, buf);
+        let mod;
+        if (exist) { Object.assign(exist, base); mod = exist; }
+        else { mod = Object.assign({ id: fid, note: '', created_at: now, source_url: f.source_url || '' }, base); mods.push(mod); }
+        await saveModuleFile(fid, buf);
+        await upsertModule(mod);
         modCount++;
       }
-      await saveModules(mods);
       const cols = await getCollections();
       const metaCols = (body.meta && body.meta.collections) || body.collections || [];
       let colCount = 0;
       for (const c0 of metaCols) {
         if (!c0 || !c0.title) continue;
         const exist = cols.find(c => c.id === c0.id);
+        let col;
         if (exist) {
           exist.slug = c0.slug || exist.slug;
           exist.title = c0.title;
@@ -1433,38 +1592,39 @@ export default {
           exist.icon_url = c0.icon_url || '';
           exist.moduleIds = c0.moduleIds || [];
           exist.updated_at = Date.now();
+          col = exist;
         } else {
-          cols.push({
+          col = {
             id: c0.id || genId(),
             slug: c0.slug || pinyinSlug(c0.title),
             title: c0.title,
             description: c0.description || '', icon_url: c0.icon_url || '',
             moduleIds: c0.moduleIds || [],
             created_at: c0.created_at || Date.now(), updated_at: Date.now()
-          });
+          };
+          cols.push(col);
         }
+        await upsertCollection(col);
         colCount++;
       }
-      await saveCollections(cols);
       return json({ ok: true, modules: modCount, collections: colCount });
     }
 
-    
     if (path === '/api/admin/collections') {
       const admin = verifyAuth(request);
       const sub = await findSubscriber(request);
       const pub = verifyPublicAuth(request);
       if (!admin && !sub && !pub) return json({ error: 'Unauthorized' }, 401);
       const cols = await getCollections();
-      const subTag = sub ? 'sub:'+sub.id : (pub ? 'pub' : '');
+      const subTag = sub ? 'sub:' + sub.id : (pub ? 'pub' : '');
       if (method === 'GET') {
         const list = admin ? cols : cols.filter(c => c.owner === subTag || c.official);
         return json(list);
       }
       if (method === 'POST') {
-        const body = await request.json().catch(()=>({}));
+        const body = await request.json().catch(() => ({}));
         const autoAll = body.autoAll === true;
-        let moduleIds = Array.isArray(body.moduleIds) ? body.moduleIds.filter(function(x){ return typeof x === 'string' && x; }) : [];
+        let moduleIds = Array.isArray(body.moduleIds) ? body.moduleIds.filter(function (x) { return typeof x === 'string' && x; }) : [];
         if (autoAll && moduleIds.length === 0) {
           const allMods = await getModules();
           moduleIds = allMods.map(m => m.id);
@@ -1473,28 +1633,26 @@ export default {
         const now = Date.now();
         let title, description, icon_url;
         if (pub) {
-          // 公共用户组：固定模板（标题/描述/图标不可更改）
           title = '玛卡巴卡的自选模块';
-          const host = (request.headers.get('Host')||'').split(':')[0];
+          const host = (request.headers.get('Host') || '').split(':')[0];
           description = '在网站：' + host + ' 自选的玛卡巴卡的模块合集';
           icon_url = 'https://raw.githubusercontent.com/MakkaPakka518/FW/refs/heads/main/widgets/tubiao/Rex-Makka.JPEG';
-          // 模块集合去重（不论顺序）：先复用官方合集（autoAll 语义匹配或组合相同），再复用已有公共合集
           const sig = moduleIds.slice().sort().join(',');
           const dupOfficial = cols.find(c => c.official && ((c.autoAll && autoAll) || (c.moduleIds && c.moduleIds.slice().sort().join(',') === sig)));
           if (dupOfficial) return json({ ok: true, exists: true, id: dupOfficial.id, slug: dupOfficial.slug }, 200);
           const dup = cols.find(c => c.owner === 'pub' && c.moduleIds && c.moduleIds.slice().sort().join(',') === sig);
           if (dup) return json({ ok: true, exists: true, id: dup.id, slug: dup.slug }, 200);
         } else {
-          title = (body.title||'').trim();
+          title = (body.title || '').trim();
           if (!title) return json({ error: 'title required' }, 400);
           if (sub && !/^[A-Za-z0-9]+$/.test(title)) return json({ error: '合集名称只能为数字或英文' }, 400);
           description = body.description || '';
           icon_url = body.icon_url || '';
         }
-        if (sub && (sub.used||0) >= (sub.quota||0)) return json({ error: '已达生成次数上限，剩余 0 次' }, 403);
+        if (sub && (sub.used || 0) >= (sub.quota || 0)) return json({ error: '已达生成次数上限，剩余 0 次' }, 403);
         const colId = genId();
-        let slug = pinyinSlug(title) || 'col-'+now;
-        if (cols.some(c => c.slug === slug)) slug = slug + '-' + colId.slice(0,8);
+        let slug = pinyinSlug(title) || 'col-' + now;
+        if (cols.some(c => c.slug === slug)) slug = slug + '-' + colId.slice(0, 8);
         const col = {
           id: colId, slug, title: title,
           description: description, icon_url: icon_url,
@@ -1504,17 +1662,18 @@ export default {
           owner: sub ? subTag : (pub ? 'pub' : 'admin'),
           created_at: now, updated_at: now
         };
-        cols.push(col);
-        await saveCollections(cols);
+        await upsertCollection(col);
         if (sub) {
-          const all = await getSubscribers();
-          const s0 = all.find(x => x.id === sub.id);
-          if (s0) { s0.used = (s0.used||0) + 1; await saveSubscribers(all); }
+          const inc = await incrementSubscriberUsed(sub.id);
+          if (!inc) {
+            await deleteCollectionRow(colId);
+            return json({ error: '已达生成次数上限，剩余 0 次' }, 403);
+          }
         }
         return json({ ok: true, id: col.id, slug: col.slug }, 201);
       }
       if (method === 'PATCH') {
-        const body = await request.json().catch(()=>({}));
+        const body = await request.json().catch(() => ({}));
         const col = cols.find(c => c.id === body.id);
         if (!col) return json({ error: 'Not found' }, 404);
         if ((sub || pub) && col.official) return json({ error: '官方合集仅管理员可修改' }, 403);
@@ -1545,7 +1704,7 @@ export default {
           col.official = body.official === true;
         }
         col.updated_at = Date.now();
-        await saveCollections(cols);
+        await upsertCollection(col);
         return json({ ok: true });
       }
       if (method === 'DELETE') {
@@ -1554,39 +1713,38 @@ export default {
         if (!col) return json({ error: 'Not found' }, 404);
         if ((sub || pub) && col.official) return json({ error: '官方合集仅管理员可删除' }, 403);
         if (sub && col.owner !== subTag) return json({ error: 'Forbidden' }, 403);
-        cols.splice(cols.indexOf(col), 1);
-        await saveCollections(cols);
+        await deleteCollectionRow(id);
         return json({ ok: true });
       }
       return json({ error: 'Method not allowed' }, 405);
     }
 
-    
     const fwdMatch = path.match(/^\/api\/collections\/([^\/]+)(?:\/(rex|fwd))?$/);
     const fwdDotMatch = path.match(/^\/api\/collections\/(.+)\.(rex|fwd)$/);
     if (fwdMatch || fwdDotMatch) {
       const cols = await getCollections();
       const slugRaw = (fwdDotMatch ? fwdDotMatch[1] : fwdMatch[1]).replace(/\/(rex|fwd)$/, '');
       let slug = slugRaw;
-      try { slug = decodeURIComponent(slugRaw); } catch (e) {  }
+      try { slug = decodeURIComponent(slugRaw); } catch (e) {}
       const col = cols.find(c => c.slug === slug);
       if (!col) return json({ error: 'Not found' }, 404);
       const allMods = await getModules();
+      const modMap = new Map(allMods.map(m => [m.id, m]));
       const widgets = [];
       const colMods = col.moduleIds || [];
       if (colMods.length > 0) {
         for (const mid of colMods) {
-          const m = allMods.find(x => x.id === mid);
+          const m = modMap.get(mid);
           if (!m) continue;
           let wid = m.widget_id;
           if ((!wid || wid === m.id) && !m.is_encrypted) {
             try {
-              const head = await env.REX_KV.get('file:'+mid, 'arrayBuffer');
+              const head = await getModuleHead(mid);
               if (head) {
-                const meta = parseMeta(m.filename, new Uint8Array(head.slice(0, 2048)));
+                const meta = parseMeta(m.filename, head);
                 wid = meta.id || mid;
               }
-            } catch(e) { wid = mid; }
+            } catch (e) { wid = mid; }
           }
           wid = wid || mid;
           widgets.push({
@@ -1599,29 +1757,6 @@ export default {
             url: url.origin + '/api/modules/' + m.id + '/raw'
           });
         }
-      } else if (col.modules && Array.isArray(col.modules)) {
-        for (const m of col.modules) {
-          const mid = m.id;
-          let wid = m.widget_id || mid;
-          if (!m.is_encrypted) {
-            try {
-              const head = await env.REX_KV.get('file:'+mid, 'arrayBuffer');
-              if (head) {
-                const meta = parseMeta(m.filename, new Uint8Array(head.slice(0, 2048)));
-                wid = meta.id || wid;
-              }
-            } catch(e) {}
-          }
-          widgets.push({
-            id: wid,
-            title: m.title || m.filename,
-            description: m.note || '',
-            requiredVersion: '0.0.1',
-            version: m.version || '1.0.0',
-            author: m.author || '',
-            url: url.origin + '/api/modules/' + mid + '/raw'
-          });
-        }
       }
       return json({
         title: col.title, description: col.description || '',
@@ -1630,13 +1765,10 @@ export default {
       }, 200, { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=60' });
     }
 
-    
     const rawMatch = path.match(/^\/api\/modules\/([^\/]+)\/raw$/) || path.match(/^\/api\/modules\/([^\/]+)$/);
     if (rawMatch) {
-      const buf = await env.REX_KV.get('file:'+rawMatch[1], 'arrayBuffer');
+      const buf = await getModuleFile(rawMatch[1]);
       if (!buf) return json({ error: 'File not found' }, 404);
-      const mods = await getModules();
-      const m = mods.find(x => x.id === rawMatch[1] || x.widget_id === rawMatch[1]);
       return new Response(buf, {
         headers: {
           'Content-Type': 'application/javascript; charset=utf-8',
@@ -1646,11 +1778,9 @@ export default {
       });
     }
 
-    
-    
     const directMatch = path.match(/^\/([a-f0-9-]{36})(?:\.js)?$/);
     if (directMatch) {
-      const buf = await env.REX_KV.get('file:'+directMatch[1], 'arrayBuffer');
+      const buf = await getModuleFile(directMatch[1]);
       if (buf) {
         return new Response(buf, {
           headers: {
@@ -1687,19 +1817,17 @@ function safeEqual(a, b) {
 async function sha256(t) {
   const d = new TextEncoder().encode(t);
   const h = await crypto.subtle.digest('SHA-256', d);
-  return Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2,'0')).join('');
+  return Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
 function genId() { return crypto.randomUUID(); }
 function pinyinSlug(t) {
-  return t.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g,'-').replace(/^-|-$/g,'').substring(0,60) || 'untitled';
+  return t.toLowerCase().replace(/[^a-z0-9\u4e00-\u9fff]+/g, '-').replace(/^-|-$/g, '').substring(0, 60) || 'untitled';
 }
 function parseMeta(fn, head) {
   const t = new TextDecoder().decode(head);
   const meta = {};
-  
   const m = t.match(/\/\*[\s\S]*?WidgetMetadata\s*\{/) || t.match(/WidgetMetadata\s*=\s*\{/);
   if (m) {
-    
     let depth = 1;
     let start = m.index + m[0].length;
     let i = start;
@@ -1709,7 +1837,6 @@ function parseMeta(fn, head) {
       i++;
     }
     const body = t.slice(start, i - 1);
-    
     const pairs = body.match(/(\w+)\s*:\s*"([^"]*)"/g);
     if (pairs) pairs.forEach(x => { const kv = x.match(/(\w+)\s*:\s*"([^"]*)"/); if (kv && !meta[kv[1]]) meta[kv[1]] = kv[2]; });
   }
