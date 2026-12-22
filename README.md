@@ -4,10 +4,6 @@
 
 > 单人可维护、零服务器成本、基于 Cloudflare D1 持久化。UI 简洁适配移动端。
 
----
-## 预览图
-预览网页：https://test.fwd.ccwu.cc 密码：test
-![网页预览图](HOME.JPEG)![网页预览图](SET.JPEG)
 
 ## 功能特性
 
